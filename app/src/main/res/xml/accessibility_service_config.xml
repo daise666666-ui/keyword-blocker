@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  几个关键点：
+  1. flagIncludeNotImportantViews 必须开，否则很多文字节点会被系统过滤掉。
+  2. flagReportViewIds 方便调试时看清节点 id，后续写"按 App 适配"要靠它。
+  3. notificationTimeout 小一点，滚动时事件刷新更跟手；代价是耗电。
+  4. 没有 SYSTEM_ALERT_WINDOW 权限也能画遮罩 —— 用 TYPE_ACCESSIBILITY_OVERLAY 即可。
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewScrolled|typeViewClicked"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagReportViewIds|flagIncludeNotImportantViews|flagRetrieveInteractiveWindows"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/accessibility_desc"
+    android:notificationTimeout="60"
+    android:settingsActivity="com.example.keywordblocker.ui.MainActivity" />
