@@ -42,7 +42,8 @@ class MainActivity : Activity() {
     private val apps = listOf(
         "淘宝" to "com.taobao.taobao",
         "京东" to "com.jingdong.app.mall",
-        "拼多多" to "com.xunmeng.pinduoduo"
+        "拼多多" to "com.xunmeng.pinduoduo",
+        "抖音" to "com.ss.android.ugc.aweme"
     )
 
     companion object {

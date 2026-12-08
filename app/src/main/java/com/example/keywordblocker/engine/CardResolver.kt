@@ -37,12 +37,17 @@ object CardResolver {
     /**
      * @param accept 候选矩形校验器：返回 true 才算一张真正的卡片。
      *               默认接受一切，保留旧行为给单测/调试用。
+     * @param trustStructural 结构可信（collectionItemInfo / 信息流容器的直接子项）时，
+     *                       即使 accept 不认（自绘卡片、被屏幕裁掉一半的卡），也返回该矩形。
+     *                       抖音商城的卡片全是自绘 ViewGroup，价格/图片节点不一定暴露，
+     *                       只靠 accept 会把整张卡判成「不是商品卡」。
      */
     fun resolve(
         node: AccessibilityNodeInfo,
         screenW: Int,
         screenH: Int,
-        accept: (AccessibilityNodeInfo, Rect) -> Boolean = { _, _ -> true }
+        accept: (AccessibilityNodeInfo, Rect) -> Boolean = { _, _ -> true },
+        trustStructural: Boolean = true
     ): Rect? {
         val own = Rect()
         node.getBoundsInScreen(own)
@@ -74,22 +79,34 @@ object CardResolver {
             val h = rect.height().toFloat()
             val plausible = w >= minW && h >= minH && h <= maxH
 
+            // 已经爬到滚动容器本身：它是列表 / 筛选条，不是一张卡，停止。
+            // 拼多多搜索页顶部的品牌横条（iQOO / 朵唯 / 巧克力豆…）就是横向 RecyclerView，
+            // 整条加起来能撑到 62% 屏高，继续往上会把整个搜索栏当成卡片盖掉。
+            if (current.isScrollable) break
+
+            // 结构上确信是卡片：列表项 / 信息流子项可能只露出半张（被屏幕边缘裁掉），
+            // 高度不满足 minH 也算，只要宽度够、没超过整页高度。
+            val structural = w >= minW && h > 0 && h <= maxH
+
             // 1) 框架语义：列表项
-            if (item == null && current.collectionItemInfo != null && plausible) {
+            if (item == null && current.collectionItemInfo != null && structural) {
+                // 列表项根节点已经是最准的答案，先试一次，省掉继续向上爬的调用
+                if (accept(current, rect)) return Rect(rect)
                 item = Candidate(current, Rect(rect))
             }
 
             // 2) 列表容器的直接子项
             val parent = current.parent
-            if (listChild == null && parent != null && plausible &&
+            if (listChild == null && parent != null && structural &&
                 parent.isScrollable && isFeedContainer(parent, screenW, screenH)
             ) {
+                if (accept(current, rect)) return Rect(rect)
                 listChild = Candidate(current, Rect(rect))
             }
 
-            // 3) 兄弟比对
-            if (sibling == null && parent != null && plausible &&
-                parentLooksLikeList(parent, current, minW)
+            // 3) 兄弟比对（最不可靠，放到最后；item/listChild 已经找到就不用再算了）
+            if (sibling == null && item == null && listChild == null && parent != null &&
+                plausible && parentLooksLikeList(parent, current, minW)
             ) {
                 sibling = Candidate(current, Rect(rect))
             }
@@ -112,6 +129,13 @@ object CardResolver {
         for (c in ordered) {
             if (accept(c.node, c.rect)) return Rect(c.rect)
         }
+
+        // 结构可信、但内容不像商品卡（自绘卡片 / 视频卡 / 只露出半张的卡）：
+        // 命中的词就在这个列表项里，这一项就是卡片，直接盖。
+        // 没有这条兜底，抖音商城里「标题能命中、价格节点没暴露」的卡会整张漏掉。
+        if (trustStructural) {
+            (item ?: listChild)?.let { return Rect(it.rect) }
+        }
         return null
     }
 
@@ -124,8 +148,9 @@ object CardResolver {
         val r = Rect()
         container.getBoundsInScreen(r)
         if (r.width() >= screenW * 0.70f && r.height() >= screenH * 0.28f) return true
-        // 有些列表不在全宽容器里，靠子节点数量兜底
-        return container.childCount >= 4
+        // 有些列表不在全宽容器里，靠子节点数量 + 高度兜底
+        // （高度门槛用来排除「品牌 / 筛选」那种几十像素高的横向 chip 条）
+        return container.childCount >= 4 && r.height() >= screenH * 0.20f
     }
 
     private fun parentLooksLikeList(
@@ -139,7 +164,9 @@ object CardResolver {
         if (selfRect.height() <= 0 || selfRect.width() <= 0) return false
 
         var similar = 0
-        for (i in 0 until parent.childCount) {
+        // 只比对前 10 个兄弟就够判断「是不是列表」了，避免大列表里一次爬几十个节点
+        val limit = minOf(parent.childCount, 10)
+        for (i in 0 until limit) {
             val child = parent.getChild(i) ?: continue
             val r = Rect()
             child.getBoundsInScreen(r)

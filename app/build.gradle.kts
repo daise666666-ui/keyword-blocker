@@ -22,8 +22,8 @@ android {
         applicationId = "com.example.keywordblocker"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "0.15"
+        versionCode = 16
+        versionName = "0.16"
     }
 
     compileOptions {
@@ -59,3 +59,4 @@ android {
 // 刻意零第三方依赖：这个 Demo 只用系统 API，方便快速验证可行性。
 dependencies {
 }
+

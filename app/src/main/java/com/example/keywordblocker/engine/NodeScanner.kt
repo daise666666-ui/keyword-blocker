@@ -37,6 +37,8 @@ object NodeScanner {
         screenW: Int,
         screenH: Int,
         maxNodes: Int = 5000,
+        /** 系统窗口（状态栏 / 通知横幅 / 导航栏）的矩形：这些区域永远不盖 */
+        systemBars: List<Rect> = emptyList(),
         shouldStop: () -> Boolean = { false }
     ): List<Hit> {
         if (root == null) return emptyList()
@@ -46,10 +48,53 @@ object NodeScanner {
         val stack = ArrayDeque<AccessibilityNodeInfo>()
         stack.addLast(root)
 
+        /** 本次扫描已经定位过的卡片矩形：同一张卡里的多个命中词直接复用，避免重复爬树 */
+        val resolvedCards = ArrayList<Rect>()
+
         val r = Rect()
         var visited = 0
         var matched = 0
         var noCard = 0
+        var inView = 0
+
+        // 只避开系统窗口：状态栏、通知横幅、底部导航栏。
+        // 搜索框 / 筛选栏故意不裁：拼多多的固定栏和列表层层叠叠，裁了反而会漏掉整张卡。
+        var chromeTop = -1
+        var chromeBottom = -1
+
+        fun computeContentClip() {
+            var top = 0
+            var bottom = screenH
+            for (bar in systemBars) {
+                if (bar.isEmpty) continue
+                if (bar.bottom <= screenH * 0.55f) {
+                    if (bar.bottom > top) top = bar.bottom
+                } else if (bar.top >= screenH * 0.45f) {
+                    if (bar.top < bottom) bottom = bar.top
+                }
+            }
+            if (bottom - top < screenH * 0.25f) {
+                // 保护区域算歪了就别全裁掉，退回只剩状态栏高度
+                top = minOf(top, (screenH * 0.06f).toInt())
+                bottom = screenH
+            }
+            chromeTop = top
+            chromeBottom = bottom
+        }
+
+        fun clipToContent(rect: Rect): Rect {
+            val out = Rect(rect)
+            if (chromeTop < 0) computeContentClip()
+            if (out.top < chromeTop) out.top = chromeTop
+            if (out.bottom > chromeBottom) out.bottom = chromeBottom
+            return out
+        }
+
+        // 性能拆解：找出「越滚越卡」到底花在哪一段
+        var tBounds = 0L
+        var tText = 0L
+        var tResolve = 0L
+        var tAgg = 0L
 
         while (stack.isNotEmpty() && visited < maxNodes) {
             // 用户开始拖动时让扫描尽快退出，避免几千次跨进程调用拖慢目标 App
@@ -57,9 +102,11 @@ object NodeScanner {
             val node = stack.removeLast()
             visited++
 
+            val b0 = SystemClock.uptimeMillis()
             node.getBoundsInScreen(r)
             val w = r.width()
             val h = r.height()
+            tBounds += SystemClock.uptimeMillis() - b0
 
             // ColorOS 会把滚出屏幕的子节点裁成「上下颠倒」的矩形（top > bottom）。
             // 这种节点本身不可见，但它的子节点可能仍然可见，所以只跳过自己、继续下钻。
@@ -69,40 +116,75 @@ object NodeScanner {
             }
             // 完全在屏幕外（纵向）→ 整棵子树跳过
             if (r.top >= screenH || r.bottom <= 0) continue
+            inView++
 
             // 1) 节点自己的文字命中 → 定位整卡
+            val t1 = SystemClock.uptimeMillis()
             val word = matchOwnText(node, engine, pkg)
+            tText += SystemClock.uptimeMillis() - t1
             if (word != null) {
                 matched++
-                val card = CardResolver.resolve(node, screenW, screenH) { cardNode, rect ->
-                    isProductCard(cardNode, rect)
+                // 这张卡已经定位过（同一张卡里有多个命中词）：直接复用矩形，不再爬树
+                val cached = resolvedCards.firstOrNull { it.contains(r) }
+                if (cached != null) {
+                    hits.add(Hit(word, Rect(cached)))
+                    continue
                 }
+                val c0 = SystemClock.uptimeMillis()
+                val card = CardResolver.resolve(
+                    node, screenW, screenH,
+                    accept = { cardNode, rect -> isProductCard(cardNode, rect) }
+                )
+                tResolve += SystemClock.uptimeMillis() - c0
                 if (card != null && !card.isEmpty) {
                     if (!node.isVisibleToUser) Log.d(TAG, "hit-but-invisible: \"$word\" $r")
+                    resolvedCards.add(Rect(card))
                     hits.add(Hit(word, card))
                     if (hits.size >= MAX_HITS) break
                 } else {
                     noCard++
                     Log.d(TAG, "matched-no-card: \"$word\" bounds=$r vis=${node.isVisibleToUser}")
                 }
-            } else if (
-                isCardCandidate(node, r, screenW, screenH) && isProductCard(node, r)
-            ) {
-                // 2) 整卡聚合匹配：卡片内任何文字命中都算。
-                //    拼多多的标题只暴露前几个字（被截断），
-                //    但店铺名/优惠标签可能是独立节点，聚合后仍能命中。
-                val cardWord = matchCardSubtree(node, engine, pkg)
-                if (cardWord != null) {
-                    hits.add(Hit(cardWord, Rect(r)))
-                    if (hits.size >= MAX_HITS) break
+            } else {
+                val a0 = SystemClock.uptimeMillis()
+                // 候选卡片整体落在已定位的卡里 → 同一个容器，跳过
+                val insideResolved = resolvedCards.any { it.contains(r) }
+                val isCard = !insideResolved &&
+                    isCardCandidate(node, r, screenW, screenH) && isProductCard(node, r)
+                if (isCard) {
+                    // 2) 整卡聚合匹配：卡片内任何文字命中都算。
+                    //    拼多多的标题只暴露前几个字（被截断），
+                    //    但店铺名/优惠标签可能是独立节点，聚合后仍能命中。
+                    val cardWord = matchCardSubtree(node, engine, pkg)
+                    if (cardWord != null) {
+                        resolvedCards.add(Rect(r))
+                        hits.add(Hit(cardWord, Rect(r)))
+                        if (hits.size >= MAX_HITS) break
+                    }
                 }
+                tAgg += SystemClock.uptimeMillis() - a0
             }
 
             pushChildren(node, stack)
         }
 
-        Log.d(TAG, "scan pkg=$pkg nodes=$visited matched=$matched noCard=$noCard hits=${hits.size} ${SystemClock.uptimeMillis() - t0}ms")
-        return hits
+        // 扫完统一裁剪：只削掉落在系统窗口（状态栏 / 通知横幅 / 导航栏）里的部分，
+        // 其余一律按卡片真实矩形画，保证整卡盖住。
+        val clipped = if (hits.isEmpty()) hits else {
+            computeContentClip()
+            hits.mapNotNull { h ->
+                val box = clipToContent(h.bounds)
+                if (box.height() > 0) Hit(h.word, box) else null
+            }
+        }
+
+        val t1 = SystemClock.uptimeMillis()
+        Log.d(
+            TAG,
+            "scan pkg=$pkg nodes=$visited inView=$inView matched=$matched noCard=$noCard hits=${clipped.size} " +
+                "bounds=${tBounds}ms text=${tText}ms resolve=${tResolve}ms agg=${tAgg}ms total=${t1 - t0}ms"
+        )
+        return clipped
     }
 
     private fun matchOwnText(node: AccessibilityNodeInfo, engine: RuleEngine, pkg: String): String? {
@@ -159,50 +241,27 @@ object NodeScanner {
      * 而「大家都在搜」「筛选」「品牌」这类区域既没有价格、也没有商品图，会被排除。
      */
     private fun isProductCard(card: AccessibilityNodeInfo, cardRect: Rect): Boolean {
-        if (hasPrice(card)) return true
-        return hasProductImage(card, cardRect)
-    }
-
-    private fun hasPrice(card: AccessibilityNodeInfo): Boolean {
-        val stack = ArrayDeque<AccessibilityNodeInfo>()
-        stack.addLast(card)
-        var visited = 0
-
-        while (stack.isNotEmpty() && visited < 200) {
-            val node = stack.removeLast()
-            visited++
-
-            val text = node.text?.toString().orEmpty()
-            if (PRICE_RE.containsMatchIn(text)) return true
-            val desc = node.contentDescription?.toString().orEmpty()
-            if (PRICE_RE.containsMatchIn(desc)) return true
-
-            val count = node.childCount
-            for (i in 0 until count) {
-                node.getChild(i)?.let { stack.addLast(it) }
-            }
-        }
-        return false
-    }
-
-    /**
-     * 真商品卡里通常有一张占大面积的主图。
-     * 「大家都在搜」「筛选」这类文字区域尺寸也够大，但没有商品图。
-     */
-    private fun hasProductImage(card: AccessibilityNodeInfo, cardRect: Rect): Boolean {
         val cardW = cardRect.width()
         val cardH = cardRect.height()
         if (cardW <= 0 || cardH <= 0) return false
         val cardArea = cardW.toLong() * cardH
 
-        val stack = ArrayDeque<AccessibilityNodeInfo>()
-        stack.addLast(card)
+        // 价格和商品图合成**一次** BFS：命中价格立刻返回，省掉第二遍遍历。
+        // 预算给到 300 个节点：抖音商城的卡片里塞了大量角标/优惠节点，
+        // 只走 120 个就到不了价格那一层，整张卡会被误判成「不是商品卡」。
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.addLast(card)
         val r = Rect()
         var visited = 0
 
-        while (stack.isNotEmpty() && visited < 140) {
-            val node = stack.removeLast()
+        while (queue.isNotEmpty() && visited < CARD_SIGNAL_NODES) {
+            val node = queue.removeFirst()
             visited++
+
+            val text = node.text?.toString().orEmpty()
+            if (text.isNotEmpty() && PRICE_RE.containsMatchIn(text)) return true
+            val desc = node.contentDescription?.toString().orEmpty()
+            if (desc.isNotEmpty() && PRICE_RE.containsMatchIn(desc)) return true
 
             val cls = node.className?.toString().orEmpty()
             // 视频卡：主图区域可能是 SurfaceView / TextureView / VideoView，
@@ -224,11 +283,14 @@ object NodeScanner {
 
             val count = node.childCount
             for (i in 0 until count) {
-                node.getChild(i)?.let { stack.addLast(it) }
+                node.getChild(i)?.let { queue.addLast(it) }
             }
         }
         return false
     }
+
+    /** 卡片里找价格/商品图的节点预算；抖音商城卡片节点多，给小了会漏卡 */
+    private const val CARD_SIGNAL_NODES = 300
 
     /** 在卡片子树里找命中的词；找到就返回该词，用于遮罩文案 */
     private fun matchCardSubtree(
@@ -236,12 +298,12 @@ object NodeScanner {
         engine: RuleEngine,
         pkg: String
     ): String? {
-        val stack = ArrayDeque<AccessibilityNodeInfo>()
-        stack.addLast(card)
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.addLast(card)
         var visited = 0
 
-        while (stack.isNotEmpty() && visited < MAX_CARD_NODES) {
-            val node = stack.removeLast()
+        while (queue.isNotEmpty() && visited < MAX_CARD_NODES) {
+            val node = queue.removeFirst()
             visited++
 
             val text = node.text?.toString()?.trim().orEmpty()
@@ -255,7 +317,7 @@ object NodeScanner {
 
             val count = node.childCount
             for (i in 0 until count) {
-                node.getChild(i)?.let { stack.addLast(it) }
+                node.getChild(i)?.let { queue.addLast(it) }
             }
         }
         return null
@@ -327,3 +389,4 @@ object NodeScanner {
         return sb.toString()
     }
 }
+

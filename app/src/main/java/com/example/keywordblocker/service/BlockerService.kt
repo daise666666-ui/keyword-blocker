@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityWindowInfo
 import com.example.keywordblocker.data.RuleStore
 import com.example.keywordblocker.engine.NodeScanner
 import com.example.keywordblocker.engine.RuleEngine
@@ -40,16 +41,14 @@ class BlockerService : AccessibilityService() {
     private var lastScanAt = 0L
 
     /** 两次扫描的最小间隔，避免内容变化事件把扫描打成连续不断的循环 */
-    private val minScanIntervalMs = 400L
+    /** 两次扫描的最小间隔；按上一次扫描耗时自适应（见 [pumpScan]） */
+    private var minScanIntervalMs = 400L
 
     private var refreshScheduled = false
     private var lastBoxes: List<OverlayLayer.Box> = emptyList()
     private var scrollLogCount = 0
 
-    /** 用户手指是否还按在屏幕上（触摸开始/结束事件） */
-    private var touching = false
-
-    /** true 表示用户正在滚动/触摸：期间遮罩完全隐藏，扫描结果也不许画出来 */
+    /** true 表示用户正在滚动：期间遮罩完全隐藏，扫描结果也不许画出来 */
     @Volatile
     private var scrolling = false
 
@@ -62,13 +61,9 @@ class BlockerService : AccessibilityService() {
         refresh()
     }
 
-    /** iOS 风格：手指离开且停止滚动后才重新扫描、重新盖上 */
+    /** iOS 风格：滚动停下后才重新扫描、重新盖上 */
     private val scrollStopTask = object : Runnable {
         override fun run() {
-            if (touching) {
-                handler.postDelayed(this, SCROLL_STOP_DELAY_MS)
-                return
-            }
             scrolling = false
             refresh()
         }
@@ -129,13 +124,8 @@ class BlockerService : AccessibilityService() {
         if (event == null) return
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> onScrolled(event)
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> schedule(450)
-            AccessibilityEvent.TYPE_TOUCH_INTERACTION_START,
-            AccessibilityEvent.TYPE_GESTURE_DETECTION_START -> onTouchStart(event)
-            AccessibilityEvent.TYPE_TOUCH_INTERACTION_END,
-            AccessibilityEvent.TYPE_GESTURE_DETECTION_END -> onTouchEnd(event)
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> schedule(150)
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                touching = false
                 scrolling = false
                 cancelScan = true
                 handler.removeCallbacks(scrollStopTask)
@@ -212,29 +202,6 @@ class BlockerService : AccessibilityService() {
         return r.height() >= resources.displayMetrics.heightPixels * 0.35f
     }
 
-    /**
-     * 手指刚按到屏幕上：立刻隐藏遮罩，并让正在跑的扫描退出。
-     * 这样不会出现「已经拖动了，旧的遮罩还盖在别的商品上」。
-     */
-    private fun onTouchStart(event: AccessibilityEvent) {
-        Log.d("KB-SCROLL", "touch start pkg=${event.packageName} type=${event.eventType}")
-        if (event.packageName?.toString() !in store.targetPackages()) return
-        touching = true
-        scrolling = true
-        cancelScan = true
-        handler.removeCallbacks(scrollStopTask)
-        hideOverlay()
-    }
-
-    /** 手指离开屏幕：给滚动/惯性一点时间，然后重新扫描。 */
-    private fun onTouchEnd(event: AccessibilityEvent) {
-        Log.d("KB-SCROLL", "touch end pkg=${event.packageName} type=${event.eventType}")
-        if (event.packageName?.toString() !in store.targetPackages()) return
-        touching = false
-        handler.removeCallbacks(scrollStopTask)
-        handler.postDelayed(scrollStopTask, SCROLL_STOP_DELAY_MS)
-    }
-
     private fun hideOverlay() {
         if (lastBoxes.isEmpty()) return
         lastBoxes = emptyList()
@@ -264,6 +231,10 @@ class BlockerService : AccessibilityService() {
      * 后台扫描泵：同一时刻只有一个扫描线程，事件只会把 [scanPending] 置位，
      * 不会堆出一串扫描任务。两次扫描之间强制留 [minScanIntervalMs] 间隔，
      * 防止淘宝持续发 CONTENT_CHANGED 时把扫描打成死循环（那才是真正卡的原因）。
+     *
+     * 这个间隔是**自适应**的：一次扫描越慢（说明目标 App 主线程正忙、每一跳都在等），
+     * 下一次就等得越久。否则「扫描 2 秒 + 隔 0.4 秒再扫」会把对方主线程一直占着，
+     * 表现出来就是越滚越卡。
      */
     private fun pumpScan() {
         if (!scanRunning.compareAndSet(false, true)) return
@@ -278,7 +249,11 @@ class BlockerService : AccessibilityService() {
                         }
                     }
                     lastScanAt = android.os.SystemClock.uptimeMillis()
-                    performScan()
+                    val cost = performScan()
+                    if (cost > 0) {
+                        // 慢扫描 → 退避 3 倍，最多 3 秒；快扫描保持 400ms
+                        minScanIntervalMs = (cost * 3).coerceIn(400L, 3000L)
+                    }
                 }
             } finally {
                 scanRunning.set(false)
@@ -287,27 +262,30 @@ class BlockerService : AccessibilityService() {
         }
     }
 
-    /** 在后台线程跑：读节点树 + 匹配 + 合并，最后把结果投回主线程画。 */
-    private fun performScan() {
+    /** 在后台线程跑：读节点树 + 匹配 + 合并，最后把结果投回主线程画。返回本次扫描耗时。 */
+    private fun performScan(): Long {
         // 用户正在滚动/触摸：这轮直接跳过，别跟目标 App 抢主线程
-        if (scrolling) return
+        if (scrolling) return 0
         cancelScan = false
 
         val t0 = android.os.SystemClock.uptimeMillis()
-        val root = rootInActiveWindow ?: return
-        val pkg = root.packageName?.toString() ?: return
+        val root = rootInActiveWindow ?: return 0
+        val pkg = root.packageName?.toString() ?: return 0
 
         if (pkg !in store.targetPackages()) {
             handler.post {
                 overlay.detach()
                 lastBoxes = emptyList()
             }
-            return
+            return 0
         }
 
         val dm = resources.displayMetrics
-        val hits = NodeScanner.scan(root, pkg, engine, dm.widthPixels, dm.heightPixels) { cancelScan }
-        if (cancelScan) return
+        val bars = systemWindowRects()
+        val hits = NodeScanner.scan(
+            root, pkg, engine, dm.widthPixels, dm.heightPixels, systemBars = bars
+        ) { cancelScan }
+        if (cancelScan) return 0
         val boxes = if (hits.isEmpty()) emptyList() else merge(hits)
         val cost = android.os.SystemClock.uptimeMillis() - t0
 
@@ -333,6 +311,28 @@ class BlockerService : AccessibilityService() {
             overlay.render(boxes)
             Log.d("KB-PERF", "refresh pkg=$pkg hits=${hits.size} boxes=${boxes.size} ${cost}ms")
         }
+        return cost
+    }
+
+    /**
+     * 系统窗口（状态栏 / 通知横幅 / 底部导航栏）的矩形。
+     * 这些是系统画的东西，遮罩永远不该盖上去——拼多多那次整个状态栏被盖掉就是这个原因。
+     */
+    private fun systemWindowRects(): List<Rect> {
+        val out = ArrayList<Rect>(4)
+        val wins = try {
+            windows
+        } catch (_: Throwable) {
+            null
+        } ?: return out
+        for (w in wins) {
+            if (w == null) continue
+            if (w.type != AccessibilityWindowInfo.TYPE_SYSTEM) continue
+            val r = Rect()
+            w.getBoundsInScreen(r)
+            if (!r.isEmpty) out.add(r)
+        }
+        return out
     }
 
     /** 多张卡片的矩形可能相互包含（文字命中了整卡，图片也命中了整卡），合并去重 */
@@ -381,7 +381,7 @@ class BlockerService : AccessibilityService() {
 
         // 同时输出「这次会盖哪些矩形」，方便和截图逐像素对照，不用再猜时序
         val boxes = merge(NodeScanner.scan(root, root.packageName?.toString() ?: "", engine,
-            dm.widthPixels, dm.heightPixels))
+            dm.widthPixels, dm.heightPixels, systemBars = systemWindowRects()))
         Log.i(TAG, "===== BOXES (${boxes.size}) =====")
         for (b in boxes) {
             Log.i(TAG, "BOX ${b.rect.toShortString()} \"${b.label}\"")
@@ -413,3 +413,4 @@ class BlockerService : AccessibilityService() {
         const val ACTION_DUMP = "com.example.keywordblocker.DUMP"
     }
 }
+

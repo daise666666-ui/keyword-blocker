@@ -78,11 +78,12 @@ class RuleStore(context: Context) {
         @Volatile
         private var loaded = false
 
-        /** 首版只支持这三个，其它 App 可在配置页手动加包名 */
+        /** 内置支持的 App；其它 App 可在配置页手动加包名 */
         val DEFAULT_PKGS = setOf(
-            "com.taobao.taobao",      // 淘宝
-            "com.jingdong.app.mall",  // 京东
-            "com.xunmeng.pinduoduo"   // 拼多多
+            "com.taobao.taobao",       // 淘宝
+            "com.jingdong.app.mall",   // 京东
+            "com.xunmeng.pinduoduo",   // 拼多多
+            "com.ss.android.ugc.aweme" // 抖音（含抖音商城）
         )
 
         fun encode(rules: List<Rule>): String {
