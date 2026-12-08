@@ -9,9 +9,9 @@
 只盖文字没用——商品卡是「图片 + 标题」的复合结构，所以这个项目的重点一直是
 **定位整张卡**，而不是高亮几个字。
 
-- **版本**：0.14（versionCode 14）
+- **版本**：0.15（versionCode 15）
 - **系统**：Android 8.0+（minSdk 26，targetSdk 35）
-- **安装包**：[`dist/KeywordBlocker-0.14.apk`](dist/KeywordBlocker-0.14.apk)（约 640 KB）
+- **安装包**：[`dist/KeywordBlocker-0.15.apk`](dist/KeywordBlocker-0.15.apk)（约 640 KB）
 - **支持范围**：淘宝、京东、拼多多
 
 ---
@@ -24,7 +24,7 @@
 - **深色模式**：跟随系统自动切换，不用手动设置。
 - 命中后盖住**整张卡片**，矩形来自节点的真实 `getBoundsInScreen()`，不是固定尺寸框。
 - 视频卡也能盖：主图是 `SurfaceView` / 自绘视频区域时，靠价格与成交文案判定商品卡。
-- 滚动时遮罩立即隐藏，停下 400ms 后重新扫描再盖；不跟手、不残留。
+- 滚动时遮罩立即隐藏，停下 100ms 后重新扫描再盖；不跟手、不残留。
 - 扫描放在后台线程，主线程只负责隐藏和重绘，避免淘宝这种大页面把主线程堵死。
 - 无障碍遮罩使用 `TYPE_ACCESSIBILITY_OVERLAY`，**不需要悬浮窗权限**。
 - 无网络权限、无第三方 SDK，规则只存在本机 `SharedPreferences`。
@@ -35,7 +35,7 @@
 
 ### 直接安装
 
-下载 [`dist/KeywordBlocker-0.14.apk`](dist/KeywordBlocker-0.14.apk)，传到手机后点安装，
+下载 [`dist/KeywordBlocker-0.15.apk`](dist/KeywordBlocker-0.15.apk)，传到手机后点安装，
 允许「安装未知应用」即可。APK 用仓库外的 demo 证书签名，仅供测试。
 
 ### 从源码构建
@@ -133,7 +133,7 @@ text 与 contentDescription 一起做归一化后匹配
 
 ### 滚动与性能
 
-- 滚动时**直接隐藏**遮罩，不做平移跟随：一收到纵向滚动就清空，400ms 内没有新的滚动事件
+- 滚动时**直接隐藏**遮罩，不做平移跟随：一收到纵向滚动就清空，100ms 内没有新的滚动事件
   才重新扫描、重新盖。滑动过程中不会出现半张卡被盖住的残影。
 - 「纵向滚动」怎么判断：`scrollDeltaY != 0` 当然是；但 ColorOS 上主列表滚动时 `dy` 恒为 0，
   这时改看滚动源——主列表的 `RecyclerView` 几乎占满整屏（高度 ≥ 屏高 35%），
@@ -229,3 +229,4 @@ keyPassword=...
 ## License
 
 [MIT](LICENSE)
+

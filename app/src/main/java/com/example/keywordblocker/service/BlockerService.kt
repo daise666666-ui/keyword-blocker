@@ -408,7 +408,7 @@ class BlockerService : AccessibilityService() {
 
     companion object {
         private const val TAG = "KB-DUMP"
-        private const val SCROLL_STOP_DELAY_MS = 400L
+        private const val SCROLL_STOP_DELAY_MS = 100L
         const val ACTION_SET_WORDS = "com.example.keywordblocker.SET_WORDS"
         const val ACTION_DUMP = "com.example.keywordblocker.DUMP"
     }
