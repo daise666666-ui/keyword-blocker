@@ -18,8 +18,10 @@ object NodeScanner {
     private const val TAG = "KB-PERF"
     private const val MAX_HITS = 40
 
-    /** 一张卡内的节点数上限，做整卡聚合匹配时用 */
-    private const val MAX_CARD_NODES = 40
+    /** 一张卡内的节点数上限，做整卡聚合匹配时用。
+     *  淘宝的「视频卡」结构是 卡片根 → 视频 → 标题 → 商品小卡 → 价格，
+     *  命中词往往在很深的子节点里，40 个节点远远不够。 */
+    private const val MAX_CARD_NODES = 180
 
     /** 整卡聚合匹配要求卡片至少占屏高 10%，避免把搜索框/标题栏也当成卡 */
     private const val CARD_MIN_HEIGHT_RATIO = 0.10f
@@ -34,7 +36,8 @@ object NodeScanner {
         engine: RuleEngine,
         screenW: Int,
         screenH: Int,
-        maxNodes: Int = 5000
+        maxNodes: Int = 5000,
+        shouldStop: () -> Boolean = { false }
     ): List<Hit> {
         if (root == null) return emptyList()
         val t0 = SystemClock.uptimeMillis()
@@ -49,6 +52,8 @@ object NodeScanner {
         var noCard = 0
 
         while (stack.isNotEmpty() && visited < maxNodes) {
+            // 用户开始拖动时让扫描尽快退出，避免几千次跨进程调用拖慢目标 App
+            if (shouldStop()) break
             val node = stack.removeLast()
             visited++
 
@@ -129,12 +134,19 @@ object NodeScanner {
     }
 
     /**
-     * 价格形态：`¥199`、`￥199`、`199元`、`3099.00元` 都算。
+     * 价格 / 成交信号：`¥199`、`￥199`、`199元`、`3099.00元` 都算。
      *
      * 淘宝新版搜索页每张卡是一个自绘 View，整段文字都在 contentDescription 里，
      * 价格写成「3099.00元」而不是「¥3099」；只认货币符号会把整页淘宝卡全判成非商品卡。
+     *
+     * 视频卡的 contentDescription 常见写法是「德芙巧克力礼盒 109.00 已售1万+件」——
+     * 既没有货币符号也没有「元」，所以再补两条：
+     *  - 两位小数的独立数字（电商价格几乎都是 x.xx 格式）
+     *  - 「已售 / 月销 / 累计售 + 数字」这种成交文案
      */
-    private val PRICE_RE = Regex("""[¥￥]|\d+(?:[.,]\d+)?\s*元""")
+    private val PRICE_RE = Regex(
+        """[¥￥]|\d+(?:[.,]\d+)?\s*元|\d+\.\d{2}(?!\d)|(?:已售|月销|累计售|销量)\s*\d"""
+    )
 
     /**
      * 这是一张「商品卡」吗？
@@ -156,7 +168,7 @@ object NodeScanner {
         stack.addLast(card)
         var visited = 0
 
-        while (stack.isNotEmpty() && visited < 60) {
+        while (stack.isNotEmpty() && visited < 200) {
             val node = stack.removeLast()
             visited++
 
@@ -188,12 +200,18 @@ object NodeScanner {
         val r = Rect()
         var visited = 0
 
-        while (stack.isNotEmpty() && visited < 60) {
+        while (stack.isNotEmpty() && visited < 140) {
             val node = stack.removeLast()
             visited++
 
             val cls = node.className?.toString().orEmpty()
-            if (cls.endsWith("ImageView") || cls.endsWith("Image")) {
+            // 视频卡：主图区域可能是 SurfaceView / TextureView / VideoView，
+            // 不认这些类名的话，带视频的商品卡会因为没有 ImageView 被判成非商品卡。
+            val isImage = cls.endsWith("ImageView") || cls.endsWith("Image")
+            val isVideo = cls.contains("Video", ignoreCase = true) ||
+                cls.endsWith("SurfaceView") ||
+                cls.endsWith("TextureView")
+            if (isImage || isVideo) {
                 node.getBoundsInScreen(r)
                 val w = r.width()
                 val h = r.height()

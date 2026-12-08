@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="kb_bg">#FF121212</color>
+    <color name="kb_title">#FFF2F2F2</color>
+    <color name="kb_text">#FFE6E6E6</color>
+    <color name="kb_subtle">#FFAAAAAA</color>
+    <color name="kb_hint">#FF8C8C8C</color>
+    <color name="kb_section">#FFCCCCCC</color>
+
+    <color name="kb_chip_bg">#FF26262A</color>
+    <color name="kb_chip_stroke">#FF3A3A40</color>
+    <color name="kb_chip_x">#FFB0B0B0</color>
+
+    <color name="kb_input_bg">#FF1E1E22</color>
+    <color name="kb_input_stroke">#FF3A3A40</color>
+
+    <color name="kb_ok">#FF81C784</color>
+    <color name="kb_warn">#FFFF8A80</color>
+</resources>

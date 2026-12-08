@@ -49,13 +49,6 @@ class RuleStore(context: Context) {
             prefs.edit().putBoolean(KEY_DEBUG, value).apply()
         }
 
-    /** 滚动时让遮罩跟随内容一起移动（App 上报滚动增量时才有效） */
-    var scrollFollow: Boolean
-        get() = prefs.getBoolean(KEY_SCROLL_FOLLOW, true)
-        set(value) {
-            prefs.edit().putBoolean(KEY_SCROLL_FOLLOW, value).apply()
-        }
-
     fun requestDump() {
         prefs.edit().putBoolean(KEY_DUMP_REQUEST, true).apply()
     }
@@ -76,7 +69,6 @@ class RuleStore(context: Context) {
         private const val KEY_RULES = "rules"
         private const val KEY_PKGS = "packages"
         private const val KEY_DEBUG = "debug"
-        private const val KEY_SCROLL_FOLLOW = "scroll_follow"
         private const val KEY_DUMP_REQUEST = "dump_request"
 
         /** 全进程共享的规则缓存（绕过 UI 与无障碍服务实例分离的问题） */

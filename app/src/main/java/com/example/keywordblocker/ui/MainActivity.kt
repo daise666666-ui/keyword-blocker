@@ -1,6 +1,8 @@
 package com.example.keywordblocker.ui
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.GradientDrawable
@@ -22,6 +24,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.example.keywordblocker.R
 import com.example.keywordblocker.data.RuleStore
 import com.example.keywordblocker.model.Rule
 
@@ -42,7 +45,14 @@ class MainActivity : Activity() {
         "拼多多" to "com.xunmeng.pinduoduo"
     )
 
+    companion object {
+        /** 导出时用它分隔，保证是一行，方便粘贴到单行输入框 */
+        private const val WORD_SEPARATOR = "|"
+    }
+
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun color(resId: Int) = getColor(resId)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -56,13 +66,13 @@ class MainActivity : Activity() {
         content.addView(TextView(this).apply {
             text = "屏蔽词"
             textSize = 24f
-            setTextColor(0xFF111111.toInt())
+            setTextColor(color(R.color.kb_title))
         })
 
         content.addView(TextView(this).apply {
             text = "命中词后，整张商品卡（图片 + 文字）一起盖住"
             textSize = 13f
-            setTextColor(0xFF777777.toInt())
+            setTextColor(color(R.color.kb_subtle))
             setPadding(0, dp(4), 0, 0)
         })
 
@@ -88,9 +98,9 @@ class MainActivity : Activity() {
         // ---------- 屏蔽词标签 ----------
         content.addView(sectionTitle("屏蔽词"))
         content.addView(TextView(this).apply {
-            text = "输入后按回车添加，点 × 删除"
+            text = "多个词用 | 分隔；粘贴后按回车或点「录入」添加，点 × 删除"
             textSize = 12f
-            setTextColor(0xFF999999.toInt())
+            setTextColor(color(R.color.kb_hint))
             setPadding(0, 0, 0, dp(8))
         })
 
@@ -109,11 +119,28 @@ class MainActivity : Activity() {
             setPadding(dp(12), dp(10), dp(12), dp(10))
             background = GradientDrawable().apply {
                 cornerRadius = dp(10).toFloat()
-                setColor(0xFFFFFFFF.toInt())
-                setStroke(dp(1), 0xFFDDDDDD.toInt())
+                setColor(color(R.color.kb_input_bg))
+                setStroke(dp(1), color(R.color.kb_input_stroke))
             }
         }
-        content.addView(wordsInput, LinearLayout.LayoutParams(
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        inputRow.addView(wordsInput, LinearLayout.LayoutParams(
+            0,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            1f
+        ))
+        inputRow.addView(Button(this).apply {
+            text = "录入"
+            textSize = 14f
+            setOnClickListener { addWordsFromButton() }
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { leftMargin = dp(8) })
+        content.addView(inputRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(10) })
@@ -134,7 +161,7 @@ class MainActivity : Activity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 val text = s?.toString().orEmpty()
-                if (text.any { it == ',' || it == '，' || it == '\n' || it == ';' || it == '；' }) {
+                if (text.any { it == ',' || it == '，' || it == '\n' || it == '\r' || it == ';' || it == '；' || it == '|' || it == '｜' }) {
                     addWordsFromInput()
                 }
             }
@@ -143,13 +170,30 @@ class MainActivity : Activity() {
             if (!hasFocus) addWordsFromInput()
         }
 
+        // ---------- 导出 ----------
+        content.addView(Button(this).apply {
+            text = "导出词表（复制到剪贴板）"
+            textSize = 14f
+            setOnClickListener { exportWords() }
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(10) })
+
+        content.addView(TextView(this).apply {
+            text = "导出为一行并用 | 分隔；可直接粘贴到微信/备忘录，换机时粘回输入框按回车即可"
+            textSize = 12f
+            setTextColor(color(R.color.kb_hint))
+            setPadding(0, dp(6), 0, 0)
+        })
+
         // ---------- 开关 ----------
         content.addView(sectionTitle("选项"))
-        content.addView(CheckBox(this).apply {
-            text = "滚动时遮罩跟随内容"
-            textSize = 14f
-            isChecked = store.scrollFollow
-            setOnCheckedChangeListener { _, checked -> store.scrollFollow = checked }
+        content.addView(TextView(this).apply {
+            text = "滚动时遮罩会先隐藏，停下后再重新识别并盖上"
+            textSize = 12f
+            setTextColor(color(R.color.kb_hint))
+            setPadding(0, 0, 0, dp(8))
         })
         content.addView(CheckBox(this).apply {
             text = "调试日志（排查用）"
@@ -189,7 +233,10 @@ class MainActivity : Activity() {
         store.rules().flatMap { it.words }.forEach { words.add(it) }
         rebuildChips()
 
-        setContentView(ScrollView(this).apply { addView(content) })
+        setContentView(ScrollView(this).apply {
+            setBackgroundColor(color(R.color.kb_bg))
+            addView(content)
+        })
     }
 
     override fun onResume() {
@@ -202,10 +249,35 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
+    // ---------------- 导出 ----------------
+
+    private fun exportWords() {
+        addWordsFromInput()
+        if (words.isEmpty()) {
+            toast("还没有屏蔽词可导出")
+            return
+        }
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        val text = words.joinToString(separator = WORD_SEPARATOR)
+        clipboard.setPrimaryClip(ClipData.newPlainText("KeywordBlocker 屏蔽词", text))
+        toast("已复制 ${words.size} 个屏蔽词（用 | 分隔）")
+    }
+
+    private fun addWordsFromButton() {
+        if (wordsInput.text?.isBlank() != false) {
+            toast("先输入或粘贴屏蔽词")
+            wordsInput.requestFocus()
+            return
+        }
+        val before = words.size
+        addWordsFromInput()
+        if (words.size == before) toast("没有新增，词可能已经在列表里了")
+    }
+
     private fun sectionTitle(text: String) = TextView(this).apply {
         this.text = text
         textSize = 15f
-        setTextColor(0xFF333333.toInt())
+        setTextColor(color(R.color.kb_section))
         setPadding(0, dp(20), 0, dp(8))
     }
 
@@ -220,21 +292,21 @@ class MainActivity : Activity() {
         val chip = FrameLayout(this).apply {
             background = GradientDrawable().apply {
                 cornerRadius = dp(14).toFloat()
-                setColor(0xFFF0F0F4.toInt())
-                setStroke(dp(1), 0xFFE2E2E8.toInt())
+                setColor(color(R.color.kb_chip_bg))
+                setStroke(dp(1), color(R.color.kb_chip_stroke))
             }
         }
         chip.addView(TextView(this).apply {
             text = word
             textSize = 14f
-            setTextColor(0xFF222222.toInt())
+            setTextColor(color(R.color.kb_text))
             setPadding(dp(12), dp(7), dp(22), dp(6))
         })
         chip.addView(TextView(this).apply {
             text = "×"
             textSize = 13f
             gravity = Gravity.CENTER
-            setTextColor(0xFF8A8A8A.toInt())
+            setTextColor(color(R.color.kb_chip_x))
             setOnClickListener { removeWord(word) }
         }, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.TOP or Gravity.END).apply {
             topMargin = dp(2)
@@ -255,7 +327,7 @@ class MainActivity : Activity() {
         if (raw.isBlank()) return
         wordsInput.setText("")
         var changed = false
-        for (part in raw.split(',', '，', '\n', ';', '；')) {
+        for (part in raw.split(',', '，', '\n', '\r', ';', '；', '|', '｜')) {
             val w = part.trim()
             if (w.isNotEmpty() && words.add(w)) changed = true
         }
@@ -294,7 +366,7 @@ class MainActivity : Activity() {
             append("● 屏蔽词：").append(words.size).append(" 个（改动即时保存）")
         }
         statusView.setTextColor(
-            if (enabled && appCount > 0) 0xFF2E7D32.toInt() else 0xFFB3261E.toInt()
+            if (enabled && appCount > 0) color(R.color.kb_ok) else color(R.color.kb_warn)
         )
     }
 
