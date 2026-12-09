@@ -130,6 +130,12 @@ class BlockerService : AccessibilityService() {
                 cancelScan = true
                 handler.removeCallbacks(scrollStopTask)
                 scrollLogCount = 0
+                // 输入法弹出（点击搜索框、评论输入框）时立即撤掉遮罩：
+                // 遮罩是覆盖窗口，不能压在键盘 / 输入框上面。
+                if (imeVisible()) {
+                    hideOverlay()
+                    return
+                }
                 schedule(0)
             }
             else -> return
@@ -280,6 +286,15 @@ class BlockerService : AccessibilityService() {
             return 0
         }
 
+        // 输入法可见时不遮：用户正在输入，遮罩不能盖住键盘或输入框
+        if (imeVisible()) {
+            handler.post {
+                lastBoxes = emptyList()
+                overlay.clear()
+            }
+            return 0
+        }
+
         val dm = resources.displayMetrics
         val bars = systemWindowRects()
         val hits = NodeScanner.scan(
@@ -292,6 +307,13 @@ class BlockerService : AccessibilityService() {
         handler.post {
             // 扫描期间用户又开始滚了：这一份结果作废，等停下后的重扫
             if (scrolling) return@post
+
+            // 扫描期间弹出了输入法：不画，避免盖住键盘
+            if (imeVisible()) {
+                lastBoxes = emptyList()
+                overlay.clear()
+                return@post
+            }
 
             val current = rootInActiveWindow?.packageName?.toString()
             if (current != pkg) return@post
@@ -312,6 +334,16 @@ class BlockerService : AccessibilityService() {
             Log.d("KB-PERF", "refresh pkg=$pkg hits=${hits.size} boxes=${boxes.size} ${cost}ms")
         }
         return cost
+    }
+
+    /**
+     * 输入法窗口是否可见。
+     * 遮罩是覆盖在应用上的窗口，不能盖到键盘上；输入时直接不画。
+     */
+    private fun imeVisible(): Boolean = try {
+        windows?.any { it != null && it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
+    } catch (_: Throwable) {
+        false
     }
 
     /**

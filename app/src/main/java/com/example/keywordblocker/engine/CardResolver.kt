@@ -35,6 +35,21 @@ object CardResolver {
     private class Candidate(val node: AccessibilityNodeInfo, val rect: Rect)
 
     /**
+     * 定位结果。
+     *
+     * @param strict true  = 内容校验通过（有价格 / 大图），是可信的商品卡
+     *               false = 只靠列表结构兜底（自绘卡片 / 只露出半张），
+     *                       调用方还要再确认这是不是商品卡，避免把评论、视频卡也盖掉
+     */
+    data class Resolution(
+        val rect: Rect,
+        val strict: Boolean,
+        /** 做兜底的列表项节点，调用方复查用 */
+        val item: AccessibilityNodeInfo?,
+        val itemRect: Rect?
+    )
+
+    /**
      * @param accept 候选矩形校验器：返回 true 才算一张真正的卡片。
      *               默认接受一切，保留旧行为给单测/调试用。
      * @param trustStructural 结构可信（collectionItemInfo / 信息流容器的直接子项）时，
@@ -48,7 +63,7 @@ object CardResolver {
         screenH: Int,
         accept: (AccessibilityNodeInfo, Rect) -> Boolean = { _, _ -> true },
         trustStructural: Boolean = true
-    ): Rect? {
+    ): Resolution? {
         val own = Rect()
         node.getBoundsInScreen(own)
         if (own.isEmpty) return null
@@ -91,7 +106,7 @@ object CardResolver {
             // 1) 框架语义：列表项
             if (item == null && current.collectionItemInfo != null && structural) {
                 // 列表项根节点已经是最准的答案，先试一次，省掉继续向上爬的调用
-                if (accept(current, rect)) return Rect(rect)
+                if (accept(current, rect)) return Resolution(Rect(rect), true, current, Rect(rect))
                 item = Candidate(current, Rect(rect))
             }
 
@@ -100,7 +115,7 @@ object CardResolver {
             if (listChild == null && parent != null && structural &&
                 parent.isScrollable && isFeedContainer(parent, screenW, screenH)
             ) {
-                if (accept(current, rect)) return Rect(rect)
+                if (accept(current, rect)) return Resolution(Rect(rect), true, current, Rect(rect))
                 listChild = Candidate(current, Rect(rect))
             }
 
@@ -127,14 +142,14 @@ object CardResolver {
 
         val ordered = listOfNotNull(item, listChild, sibling, clickable, fallback)
         for (c in ordered) {
-            if (accept(c.node, c.rect)) return Rect(c.rect)
+            if (accept(c.node, c.rect)) return Resolution(Rect(c.rect), true, c.node, Rect(c.rect))
         }
 
         // 结构可信、但内容不像商品卡（自绘卡片 / 视频卡 / 只露出半张的卡）：
         // 命中的词就在这个列表项里，这一项就是卡片，直接盖。
         // 没有这条兜底，抖音商城里「标题能命中、价格节点没暴露」的卡会整张漏掉。
         if (trustStructural) {
-            (item ?: listChild)?.let { return Rect(it.rect) }
+            (item ?: listChild)?.let { return Resolution(Rect(it.rect), false, it.node, Rect(it.rect)) }
         }
         return null
     }
@@ -179,3 +194,4 @@ object CardResolver {
         return similar >= 2
     }
 }
+

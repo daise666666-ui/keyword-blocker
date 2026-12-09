@@ -55,7 +55,11 @@ object NodeScanner {
         var visited = 0
         var matched = 0
         var noCard = 0
+        var noListing = 0
         var inView = 0
+
+        /** 当前页是不是商品详情页（底部有「加入购物车 / 立即购买 / 发起拼单」）。 */
+        var detailPage = false
 
         // 只避开系统窗口：状态栏、通知横幅、底部导航栏。
         // 搜索框 / 筛选栏故意不裁：拼多多的固定栏和列表层层叠叠，裁了反而会漏掉整张卡。
@@ -120,7 +124,9 @@ object NodeScanner {
 
             // 1) 节点自己的文字命中 → 定位整卡
             val t1 = SystemClock.uptimeMillis()
-            val word = matchOwnText(node, engine, pkg)
+            val own = readTexts(node, engine, pkg)
+            if (own.detail && isBuyBar(node, screenW, screenH)) detailPage = true
+            val word = own.word
             tText += SystemClock.uptimeMillis() - t1
             if (word != null) {
                 matched++
@@ -131,26 +137,38 @@ object NodeScanner {
                     continue
                 }
                 val c0 = SystemClock.uptimeMillis()
-                val card = CardResolver.resolve(
-                    node, screenW, screenH,
-                    accept = { cardNode, rect -> isProductCard(cardNode, rect) }
-                )
+                // 先确认这个词是在「商品列表的某一行」里：详情页 / 评论区 / 视频列表一律不算。
+                // 没有这道门槛，点进商品详情、刷抖音评论也会被当成商品卡盖掉。
+                val listing = productListingItem(node, screenW, screenH)
+                val card = if (listing != null) {
+                    CardResolver.resolve(
+                        node, screenW, screenH,
+                        accept = { cardNode, rect -> isProductCard(cardNode, rect) }
+                    )
+                } else {
+                    null
+                }
                 tResolve += SystemClock.uptimeMillis() - c0
-                if (card != null && !card.isEmpty) {
+                if (card != null && !card.rect.isEmpty && listing != null) {
                     if (!node.isVisibleToUser) Log.d(TAG, "hit-but-invisible: \"$word\" $r")
-                    resolvedCards.add(Rect(card))
-                    hits.add(Hit(word, card))
+                    resolvedCards.add(Rect(card.rect))
+                    hits.add(Hit(word, card.rect))
                     if (hits.size >= MAX_HITS) break
                 } else {
                     noCard++
-                    Log.d(TAG, "matched-no-card: \"$word\" bounds=$r vis=${node.isVisibleToUser}")
+                    if (listing == null) noListing++
+                    Log.d(
+                        TAG,
+                        "matched-no-card: \"$word\" listing=${listing != null} bounds=$r vis=${node.isVisibleToUser}"
+                    )
                 }
             } else {
                 val a0 = SystemClock.uptimeMillis()
                 // 候选卡片整体落在已定位的卡里 → 同一个容器，跳过
                 val insideResolved = resolvedCards.any { it.contains(r) }
                 val isCard = !insideResolved &&
-                    isCardCandidate(node, r, screenW, screenH) && isProductCard(node, r)
+                    isCardCandidate(node, r, screenW, screenH) &&
+                    productListingItem(node, screenW, screenH) != null
                 if (isCard) {
                     // 2) 整卡聚合匹配：卡片内任何文字命中都算。
                     //    拼多多的标题只暴露前几个字（被截断），
@@ -168,6 +186,13 @@ object NodeScanner {
             pushChildren(node, stack)
         }
 
+        // 商品详情页不遮：底部有「加入购物车 / 立即购买 / 发起拼单」的页面是详情页，
+        // 不是商品浏览列表。用户点进去看商品时不该再盖。
+        if (detailPage) {
+            Log.d(TAG, "detail page (buy bar found): drop ${hits.size} hits")
+            return emptyList()
+        }
+
         // 扫完统一裁剪：只削掉落在系统窗口（状态栏 / 通知横幅 / 导航栏）里的部分，
         // 其余一律按卡片真实矩形画，保证整卡盖住。
         val clipped = if (hits.isEmpty()) hits else {
@@ -181,22 +206,39 @@ object NodeScanner {
         val t1 = SystemClock.uptimeMillis()
         Log.d(
             TAG,
-            "scan pkg=$pkg nodes=$visited inView=$inView matched=$matched noCard=$noCard hits=${clipped.size} " +
+            "scan pkg=$pkg nodes=$visited inView=$inView matched=$matched noCard=$noCard noListing=$noListing hits=${clipped.size} " +
                 "bounds=${tBounds}ms text=${tText}ms resolve=${tResolve}ms agg=${tAgg}ms total=${t1 - t0}ms"
         )
         return clipped
     }
 
-    private fun matchOwnText(node: AccessibilityNodeInfo, engine: RuleEngine, pkg: String): String? {
+    /** 商品详情页的底部按钮：出现这些文案说明当前是详情页，不是商品列表 */
+    private val DETAIL_RE = Regex(
+        """加入购物车|立即购买|发起拼单|单独购买|去拼单|立即拼单|领券购买|立即抢购"""
+    )
+
+    /** 一次读取节点的 text / contentDescription：同时判断命中词和是否详情页按钮 */
+    private class NodeText(val word: String?, val detail: Boolean)
+
+    private fun readTexts(node: AccessibilityNodeInfo, engine: RuleEngine, pkg: String): NodeText {
+        var word: String? = null
+        var detail = false
+
         val text = node.text?.toString()?.trim().orEmpty()
-        if (text.isNotEmpty() && engine.match(text, pkg) != null) {
-            return extractWord(text, engine, pkg)
+        if (text.isNotEmpty()) {
+            if (DETAIL_RE.containsMatchIn(text)) detail = true
+            if (word == null && engine.match(text, pkg) != null) {
+                word = extractWord(text, engine, pkg)
+            }
         }
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
-        if (desc.isNotEmpty() && engine.match(desc, pkg) != null) {
-            return extractWord(desc, engine, pkg)
+        if (desc.isNotEmpty()) {
+            if (DETAIL_RE.containsMatchIn(desc)) detail = true
+            if (word == null && engine.match(desc, pkg) != null) {
+                word = extractWord(desc, engine, pkg)
+            }
         }
-        return null
+        return NodeText(word, detail)
     }
 
     /** 卡片尺寸校验：太小是按钮/搜索框，太大是列表/整页 */
@@ -291,6 +333,116 @@ object NodeScanner {
 
     /** 卡片里找价格/商品图的节点预算；抖音商城卡片节点多，给小了会漏卡 */
     private const val CARD_SIGNAL_NODES = 300
+
+    /**
+     * 电商信号：价格、成交、优惠。只有商品列表里的卡片会同时具备这些。
+     * 评论区、视频标题、商品详情页的正文都不会有（详情页的标题块里没有价格）。
+     */
+    private val COMMERCE_RE = Regex(
+        """[¥￥]|\d+(?:[.,]\d+)?\s*元|\d+\.\d{2}(?!\d)|(?:已售|月销|累计售|销量)\s*\d|""" +
+            """补贴价|券后|到手价|包邮|\d+\s*人(?:付款|拼过|购买)|加购|免息|分期"""
+    )
+
+    /**
+     * 这个词是不是落在「商品列表的一行」里？是就返回那一行的节点。
+     *
+     * 判据：
+     *  1. 从命中节点往上爬，最近的列表项（挂在可滚动信息流下面 / 带 collectionItemInfo）
+     *     就是候选卡；爬到整页高度（> 62% 屏高）说明已经离开列表，直接放弃。
+     *  2. 这一行里必须有价格 / 成交 / 优惠信号，否则不是商品卡。
+     *
+     * 商品详情页（一整块详情内容）、抖音评论区、视频列表都过不了这两条，
+     * 所以点进详情、刷评论时不会再乱盖。
+     */
+    private fun productListingItem(
+        node: AccessibilityNodeInfo,
+        screenW: Int,
+        screenH: Int
+    ): AccessibilityNodeInfo? {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        val r = Rect()
+        while (current != null && depth < 12) {
+            current.getBoundsInScreen(r)
+            val h = r.height()
+            // 已经爬到整页 / 详情页大容器：再往上都是页面而不是卡片
+            if (h > screenH * CARD_MAX_HEIGHT_RATIO) return null
+
+            val parent = current.parent
+            val isItem = current.collectionItemInfo != null ||
+                (parent != null && parent.isScrollable && isFeedContainer(parent, screenW, screenH))
+
+            if (isItem) {
+                if (r.width() < screenW * CARD_MIN_WIDTH_RATIO || h <= 0) return null
+                // 商品卡不会是一条细横条：优惠券 / 品牌横条 / tab 条的高宽比很小，
+                // 它们里面有「¥」也会被当成卡，必须排掉。
+                if (h < r.width() * 0.22f) return null
+                return if (hasCommerceSignal(current)) current else null
+            }
+
+            current = parent
+            depth++
+        }
+        return null
+    }
+
+    /**
+     * 底部购买栏：几乎占满屏宽、只有窄窄一条、贴着屏幕底部。
+     * 搜索结果里的「立即抢购」促销卡是整张大卡的一部分，形状完全不同，不会命中。
+     */
+    private fun isBuyBar(node: AccessibilityNodeInfo, screenW: Int, screenH: Int): Boolean {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        val r = Rect()
+        while (current != null && depth < 5) {
+            current.getBoundsInScreen(r)
+            val w = r.width()
+            val h = r.height()
+            if (w >= screenW * 0.70f &&
+                h >= screenH * 0.03f && h <= screenH * 0.18f &&
+                r.top >= screenH * 0.82f
+            ) {
+                return true
+            }
+            current = current.parent
+            depth++
+        }
+        return false
+    }
+
+    /** 整棵子树找电商信号（价格 / 成交 / 优惠），预算与卡片定位一致 */
+    private fun hasCommerceSignal(card: AccessibilityNodeInfo): Boolean {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.addLast(card)
+        var visited = 0
+
+        while (queue.isNotEmpty() && visited < CARD_SIGNAL_NODES) {
+            val node = queue.removeFirst()
+            visited++
+
+            val text = node.text?.toString().orEmpty()
+            if (text.isNotEmpty() && COMMERCE_RE.containsMatchIn(text)) return true
+            val desc = node.contentDescription?.toString().orEmpty()
+            if (desc.isNotEmpty() && COMMERCE_RE.containsMatchIn(desc)) return true
+
+            val count = node.childCount
+            for (i in 0 until count) {
+                node.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+        return false
+    }
+
+    /** 真正的信息流容器：几乎占满屏宽，且高度足够放下至少一行卡片 */
+    private fun isFeedContainer(
+        container: AccessibilityNodeInfo,
+        screenW: Int,
+        screenH: Int
+    ): Boolean {
+        val r = Rect()
+        container.getBoundsInScreen(r)
+        return r.width() >= screenW * 0.70f && r.height() >= screenH * 0.28f
+    }
 
     /** 在卡片子树里找命中的词；找到就返回该词，用于遮罩文案 */
     private fun matchCardSubtree(
