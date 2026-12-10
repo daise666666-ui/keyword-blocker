@@ -18,11 +18,6 @@ object NodeScanner {
     private const val TAG = "KB-PERF"
     private const val MAX_HITS = 40
 
-    /** 一张卡内的节点数上限，做整卡聚合匹配时用。
-     *  淘宝的「视频卡」结构是 卡片根 → 视频 → 标题 → 商品小卡 → 价格，
-     *  命中词往往在很深的子节点里，40 个节点远远不够。 */
-    private const val MAX_CARD_NODES = 180
-
     /** 整卡聚合匹配要求卡片至少占屏高 10%，避免把搜索框/标题栏也当成卡 */
     private const val CARD_MIN_HEIGHT_RATIO = 0.10f
     private const val CARD_MAX_HEIGHT_RATIO = 0.62f
@@ -50,6 +45,9 @@ object NodeScanner {
 
         /** 本次扫描已经定位过的卡片矩形：同一张卡里的多个命中词直接复用，避免重复爬树 */
         val resolvedCards = ArrayList<Rect>()
+
+        /** 已经做过「整卡聚合」的卡片矩形：同一张卡内部的嵌套容器不再重复 BFS */
+        val analyzedCards = ArrayList<Rect>()
 
         val r = Rect()
         var visited = 0
@@ -140,43 +138,53 @@ object NodeScanner {
                 // 先确认这个词是在「商品列表的某一行」里：详情页 / 评论区 / 视频列表一律不算。
                 // 没有这道门槛，点进商品详情、刷抖音评论也会被当成商品卡盖掉。
                 val listing = productListingItem(node, screenW, screenH)
+                // 性能关键：productListingItem 已经确认这个列表项是「带价格/成交信号的整卡」，
+                // 所以 CardResolver 一旦爬到同一个列表项就直接认，不再对它重新做一次
+                // 300 节点的 isProductCard 子树扫描。以前每张卡都要多扫 300+ 次跨进程调用。
                 val card = if (listing != null) {
                     CardResolver.resolve(
                         node, screenW, screenH,
-                        accept = { cardNode, rect -> isProductCard(cardNode, rect) }
+                        accept = { cardNode, rect -> cardNode == listing.node || isProductCard(cardNode, rect) }
                     )
                 } else {
                     null
                 }
                 tResolve += SystemClock.uptimeMillis() - c0
                 if (card != null && !card.rect.isEmpty && listing != null) {
-                    if (!node.isVisibleToUser) Log.d(TAG, "hit-but-invisible: \"$word\" $r")
                     resolvedCards.add(Rect(card.rect))
                     hits.add(Hit(word, card.rect))
                     if (hits.size >= MAX_HITS) break
                 } else {
                     noCard++
                     if (listing == null) noListing++
-                    Log.d(
-                        TAG,
-                        "matched-no-card: \"$word\" listing=${listing != null} bounds=$r vis=${node.isVisibleToUser}"
-                    )
+                    Log.d(TAG, "matched-no-card: \"$word\" listing=${listing != null} bounds=$r")
                 }
             } else {
                 val a0 = SystemClock.uptimeMillis()
                 // 候选卡片整体落在已定位的卡里 → 同一个容器，跳过
                 val insideResolved = resolvedCards.any { it.contains(r) }
-                val isCard = !insideResolved &&
-                    isCardCandidate(node, r, screenW, screenH) &&
-                    productListingItem(node, screenW, screenH) != null
-                if (isCard) {
+                // 这张卡（或它的外层容器）刚刚已经聚合过了 → 不必再来一遍
+                val insideAnalyzed = analyzedCards.any { it.contains(r) }
+                // 只在「真正的列表行」上做整卡聚合。先用纯结构爬树找到那一行
+                // （不做价格子树扫描），再在那一行的子树上用一遍 BFS 同时判
+                // 「命中词 + 价格/成交信号」。DFS 保证列表行比它的子节点先访问，
+                // analyzedCards 再挡掉同一张卡里的嵌套容器，一张卡只 BFS 一次。
+                val listing = if (!insideResolved && !insideAnalyzed &&
+                    isCardCandidate(node, r, screenW, screenH)
+                ) {
+                    productListingItem(node, screenW, screenH, requireCommerce = false)
+                } else {
+                    null
+                }
+                if (listing != null) {
+                    analyzedCards.add(Rect(listing.bounds))
                     // 2) 整卡聚合匹配：卡片内任何文字命中都算。
                     //    拼多多的标题只暴露前几个字（被截断），
                     //    但店铺名/优惠标签可能是独立节点，聚合后仍能命中。
-                    val cardWord = matchCardSubtree(node, engine, pkg)
+                    val cardWord = matchProductCardSubtree(listing.node, engine, pkg)
                     if (cardWord != null) {
-                        resolvedCards.add(Rect(r))
-                        hits.add(Hit(cardWord, Rect(r)))
+                        resolvedCards.add(Rect(listing.bounds))
+                        hits.add(Hit(cardWord, Rect(listing.bounds)))
                         if (hits.size >= MAX_HITS) break
                     }
                 }
@@ -227,18 +235,23 @@ object NodeScanner {
         val text = node.text?.toString()?.trim().orEmpty()
         if (text.isNotEmpty()) {
             if (DETAIL_RE.containsMatchIn(text)) detail = true
-            if (word == null && engine.match(text, pkg) != null) {
-                word = extractWord(text, engine, pkg)
-            }
+            // match 只算一次：以前这里先 engine.match 判空、再 extractWord 里又 match 一遍，
+            // 每个节点白白多做一次「归一化 + 全词表扫描」，淘宝上千节点时纯属浪费。
+            if (word == null) word = matchWord(text, engine, pkg)
         }
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
         if (desc.isNotEmpty()) {
             if (DETAIL_RE.containsMatchIn(desc)) detail = true
-            if (word == null && engine.match(desc, pkg) != null) {
-                word = extractWord(desc, engine, pkg)
-            }
+            if (word == null) word = matchWord(desc, engine, pkg)
         }
         return NodeText(word, detail)
+    }
+
+    /** 命中了就返回命中的词（可能是空串），没命中返回 null。只调用一次 engine.match。 */
+    private fun matchWord(text: String, engine: RuleEngine, pkg: String): String? {
+        if (text.isEmpty()) return null
+        val rule = engine.match(text, pkg) ?: return null
+        return wordFromRule(text, rule)
     }
 
     /** 卡片尺寸校验：太小是按钮/搜索框，太大是列表/整页 */
@@ -344,7 +357,7 @@ object NodeScanner {
     )
 
     /**
-     * 这个词是不是落在「商品列表的一行」里？是就返回那一行的节点。
+     * 这个词是不是落在「商品列表的一行」里？是就返回那一行（节点 + 屏幕矩形）。
      *
      * 判据：
      *  1. 从命中节点往上爬，最近的列表项（挂在可滚动信息流下面 / 带 collectionItemInfo）
@@ -353,12 +366,18 @@ object NodeScanner {
      *
      * 商品详情页（一整块详情内容）、抖音评论区、视频列表都过不了这两条，
      * 所以点进详情、刷评论时不会再乱盖。
+     *
+     * [requireCommerce] = false 时只做结构定位，不做价格/成交子树扫描；
+     * 调用方会用自己的「词 + 电商信号」单遍 BFS 一起判，避免同一棵子树扫两遍。
      */
+    private class Listing(val node: AccessibilityNodeInfo, val bounds: Rect)
+
     private fun productListingItem(
         node: AccessibilityNodeInfo,
         screenW: Int,
-        screenH: Int
-    ): AccessibilityNodeInfo? {
+        screenH: Int,
+        requireCommerce: Boolean = true
+    ): Listing? {
         var current: AccessibilityNodeInfo? = node
         var depth = 0
         val r = Rect()
@@ -377,7 +396,8 @@ object NodeScanner {
                 // 商品卡不会是一条细横条：优惠券 / 品牌横条 / tab 条的高宽比很小，
                 // 它们里面有「¥」也会被当成卡，必须排掉。
                 if (h < r.width() * 0.22f) return null
-                return if (hasCommerceSignal(current)) current else null
+                if (requireCommerce && !hasCommerceSignal(current)) return null
+                return Listing(current, Rect(r))
             }
 
             current = parent
@@ -444,8 +464,16 @@ object NodeScanner {
         return r.width() >= screenW * 0.70f && r.height() >= screenH * 0.28f
     }
 
-    /** 在卡片子树里找命中的词；找到就返回该词，用于遮罩文案 */
-    private fun matchCardSubtree(
+    /**
+     * 在「整张卡」的子树里**一遍**同时做两件事：
+     *  1. 找命中的屏蔽词；
+     *  2. 确认这张卡有价格 / 成交 / 优惠信号。
+     *
+     * 必须两件事都成立才算商品卡：抖音评论区、视频列表、商品详情正文都没有
+     * 价格/成交信号，所以不会在这里被误判。以前是 hasCommerceSignal 扫一遍、
+     * matchCardSubtree 再扫一遍，同一棵子树要被跨进程读两轮，淘宝上非常致命。
+     */
+    private fun matchProductCardSubtree(
         card: AccessibilityNodeInfo,
         engine: RuleEngine,
         pkg: String
@@ -453,18 +481,24 @@ object NodeScanner {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.addLast(card)
         var visited = 0
+        var word: String? = null
+        var signal = false
 
-        while (queue.isNotEmpty() && visited < MAX_CARD_NODES) {
+        while (queue.isNotEmpty() && visited < CARD_SIGNAL_NODES) {
             val node = queue.removeFirst()
             visited++
 
             val text = node.text?.toString()?.trim().orEmpty()
-            if (text.isNotEmpty() && engine.match(text, pkg) != null) {
-                return extractWord(text, engine, pkg)
+            if (text.isNotEmpty()) {
+                if (!signal && COMMERCE_RE.containsMatchIn(text)) signal = true
+                if (word == null) word = matchWord(text, engine, pkg)
+                if (signal && word != null) return word
             }
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
-            if (desc.isNotEmpty() && engine.match(desc, pkg) != null) {
-                return extractWord(desc, engine, pkg)
+            if (desc.isNotEmpty()) {
+                if (!signal && COMMERCE_RE.containsMatchIn(desc)) signal = true
+                if (word == null) word = matchWord(desc, engine, pkg)
+                if (signal && word != null) return word
             }
 
             val count = node.childCount
@@ -483,8 +517,7 @@ object NodeScanner {
     }
 
     /** 找出到底是哪个词命中的，用来在遮罩上显示原因 */
-    private fun extractWord(text: String, engine: RuleEngine, pkg: String): String {
-        val rule = engine.match(text, pkg) ?: return ""
+    private fun wordFromRule(text: String, rule: com.example.keywordblocker.model.Rule): String {
         val norm = TextNorm.norm(text)
         if (rule.mode == com.example.keywordblocker.model.MatchMode.REGEX) {
             return rule.words.firstOrNull { w ->
